@@ -59,6 +59,7 @@ from config import (
     MOMENTUM_BOT_ID,
     VOICE_LIVE_MAX_SECONDS,
     VOICE_LIVE_MIN_SECONDS,
+    VOICE_LIVE_SPEECH_RMS,
 )
 
 logger = logging.getLogger("momentum_bot.mixsink")
@@ -220,10 +221,15 @@ class MixingWaveSink(voice_recv.AudioSink):
             if ssrc is not None:
                 self._track_speaker(ssrc, user, tick)
             # Live side-channels: a person is talking right now (barge-in), and
-            # their audio is buffered for on-the-fly transcription.
-            self.last_human_frame = now
+            # their audio is buffered for on-the-fly transcription. "Talking" is
+            # judged by energy, not by packet arrival: many clients keep sending
+            # packets through every pause, so on 22.11.2026 a turn only closed
+            # when the speaker stopped transmitting altogether.
+            voiced = audioop.rms(pcm, _WIDTH) >= VOICE_LIVE_SPEECH_RMS
+            if voiced:
+                self.last_human_frame = now
             if self.live_enabled and ssrc is not None:
-                self._live_append(ssrc, user, pcm, tick, now)
+                self._live_append(ssrc, user, pcm, tick, now, voiced)
             # Finalize ticks that are safely behind the newest audio we've placed.
             self._flush_through(self._max_tick - _REORDER_FRAMES)
 
@@ -255,13 +261,24 @@ class MixingWaveSink(voice_recv.AudioSink):
     # pure observer of the mix; write_bot_frame is the one *input*, and it goes
     # through the same bucket/diarization path as any other speaker.
 
-    def _live_append(self, ssrc: int, user, pcm: bytes, tick: int, now: float) -> None:
+    def _live_append(self, ssrc: int, user, pcm: bytes, tick: int, now: float,
+                     voiced: bool = True) -> None:
         """Buffer one frame of a speaker's in-progress utterance.
+
+        Only a ``voiced`` frame opens an utterance or keeps it alive; quiet frames
+        inside one are kept (they are part of the audio) but don't refresh
+        ``last_wall``, so a pause closes the turn even while packets keep coming.
+        A buffer that reaches the cap is marked ``full`` and handed over on the
+        next poll; speech after that opens a fresh buffer.
 
         Caller must hold self._lock.
         """
         buf = self._live.get(ssrc)
+        if buf is not None and buf.get("full"):
+            return   # waiting for the poll to take it
         if buf is None:
+            if not voiced:
+                return
             buf = self._live[ssrc] = {
                 "user_id": getattr(user, "id", None),
                 "name": (getattr(user, "display_name", None)
@@ -269,6 +286,7 @@ class MixingWaveSink(voice_recv.AudioSink):
                 "pcm": bytearray(),
                 "first_tick": tick,
                 "last_wall": now,
+                "voiced_bytes": 0,
             }
         elif buf["user_id"] is None:
             # The router can resolve the member a few frames into a stream; take
@@ -277,9 +295,12 @@ class MixingWaveSink(voice_recv.AudioSink):
             name = getattr(user, "display_name", None) or getattr(user, "name", None)
             if name:
                 buf["name"] = name
-        buf["last_wall"] = now
-        if len(buf["pcm"]) < _MAX_LIVE_BYTES:
-            buf["pcm"] += pcm
+        if voiced:
+            buf["last_wall"] = now
+            buf["voiced_bytes"] += len(pcm)
+        buf["pcm"] += pcm
+        if len(buf["pcm"]) >= _MAX_LIVE_BYTES:
+            buf["full"] = True
         # Self-heal when there is no consumer (see _LIVE_STALE_SECONDS).
         stale = [s for s, b in self._live.items() if now - b["last_wall"] > _LIVE_STALE_SECONDS]
         for s in stale:
@@ -297,27 +318,31 @@ class MixingWaveSink(voice_recv.AudioSink):
         further frame ever arrives — a callback-based design would sit on that
         last utterance forever. Polling closes it on the clock instead.
 
-        Buffers shorter than VOICE_LIVE_MIN_SECONDS are dropped (a cough, an
-        "mhm" — nothing worth an API call). Each returned dict is
-        ``{"user_id", "name", "pcm", "start", "seconds"}`` with ``start`` in
-        seconds from the beginning of the recording.
+        Buffers with less than VOICE_LIVE_MIN_SECONDS of *voiced* audio are
+        dropped (a cough, an "mhm" — nothing worth an API call). Each returned
+        dict is ``{"user_id", "name", "pcm", "start", "seconds",
+        "voiced_seconds", "closed_by"}`` with ``start`` in seconds from the
+        beginning of the recording and ``closed_by`` "gap" or "cap".
         """
         out: list[dict] = []
         with self._lock:
             if self._closed:
                 return out
-            done = [s for s, b in self._live.items() if now - b["last_wall"] >= gap_seconds]
+            done = [s for s, b in self._live.items()
+                    if b.get("full") or now - b["last_wall"] >= gap_seconds]
             for ssrc in done:
                 buf = self._live.pop(ssrc)
-                pcm = bytes(buf["pcm"])
-                if len(pcm) < _MIN_LIVE_BYTES:
+                if buf["voiced_bytes"] < _MIN_LIVE_BYTES:
                     continue
+                pcm = bytes(buf["pcm"])
                 out.append({
                     "user_id": buf["user_id"],
                     "name": buf["name"],
                     "pcm": pcm,
                     "start": round(buf["first_tick"] * _FRAME_SECONDS, 2),
                     "seconds": round(len(pcm) / (_RATE * _CHANNELS * _WIDTH), 2),
+                    "voiced_seconds": round(buf["voiced_bytes"] / (_RATE * _CHANNELS * _WIDTH), 2),
+                    "closed_by": "cap" if buf.get("full") else "gap",
                 })
         return out
 

@@ -23,7 +23,8 @@ from voice_live import (
 )
 
 try:
-    from mixsink import _FRAME_BYTES, MixingWaveSink
+    from mixsink import _FRAME_BYTES, _MAX_LIVE_BYTES, MixingWaveSink
+    _MAX_LIVE_FRAMES = _MAX_LIVE_BYTES // _FRAME_BYTES
     _HAS_VOICE_RECV = True
 except ImportError:  # pragma: no cover - system python without voice_recv
     _HAS_VOICE_RECV = False
@@ -199,10 +200,54 @@ class TestSinkLiveTap(unittest.TestCase):
             except OSError:
                 pass
 
-    def _speak(self, ssrc, member, frames, start_rtp=1000):
-        frame = b"\x01\x00" * (_FRAME_BYTES // 2)
+    def _speak(self, ssrc, member, frames, start_rtp=1000, loud=True):
+        # Discord keeps sending packets through pauses for many clients, so only
+        # the frame's energy tells speech from silence: "loud" is ~speech level
+        # (RMS 2000), not loud is digital near-silence (RMS 1).
+        sample = b"\xd0\x07" if loud else b"\x01\x00"
+        frame = sample * (_FRAME_BYTES // 2)
         for i in range(frames):
             self.sink.write(member, _FakeData(frame, ssrc, start_rtp + i * 960))
+
+    def test_pause_inside_a_packet_stream_closes_the_utterance(self):
+        # 22.11.2026: the client sent packets through every pause, so a turn closed
+        # only after minutes. A silent stretch must close it like a packet gap does.
+        self.sink.live_enabled = True
+        ludwik = _FakeMember(1, "Ludwik")
+        self._speak(11, ludwik, 50)
+        time.sleep(0.6)
+        self._speak(11, ludwik, 30, start_rtp=1000 + 50 * 960, loud=False)
+        out = self.sink.take_finished_utterances(time.perf_counter(), 0.5)
+        self.assertEqual([(u["name"], u["seconds"]) for u in out], [("Ludwik", 1.6)])
+
+    def test_short_blip_padded_with_quiet_packets_is_dropped(self):
+        # The minimum length counts speech, not the quiet tail collected while the
+        # turn waits to close — otherwise every cough goes to Whisper.
+        self.sink.live_enabled = True
+        ludwik = _FakeMember(1, "Ludwik")
+        self._speak(11, ludwik, 5)
+        self._speak(11, ludwik, 60, start_rtp=1000 + 5 * 960, loud=False)
+        self.assertEqual(
+            self.sink.take_finished_utterances(time.perf_counter() + 10, 0.5), []
+        )
+
+    def test_silent_packets_alone_start_no_utterance(self):
+        self.sink.live_enabled = True
+        self._speak(11, _FakeMember(1, "Ludwik"), 100, loud=False)
+        self.assertEqual(
+            (self.sink.take_finished_utterances(time.perf_counter() + 10, 0.5),
+             self.sink.last_human_frame),
+            ([], 0.0),
+        )
+
+    def test_full_buffer_is_handed_over_while_still_speaking(self):
+        # Before: the first 30 s were kept, the rest dropped, and the buffer waited
+        # for the speaker to stop — a wake word later in a monologue never arrived.
+        self.sink.live_enabled = True
+        ludwik = _FakeMember(1, "Ludwik")
+        self._speak(11, ludwik, _MAX_LIVE_FRAMES + 10)
+        out = self.sink.take_finished_utterances(time.perf_counter(), 0.5)
+        self.assertEqual([len(u["pcm"]) for u in out], [_MAX_LIVE_FRAMES * _FRAME_BYTES])
 
     def test_disabled_by_default_buffers_nothing(self):
         self._speak(11, _FakeMember(1, "Ludwik"), 50)

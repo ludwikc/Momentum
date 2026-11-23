@@ -97,8 +97,14 @@ VOICE_LIVE_DAILY_LIMIT = 20        # wywołań na osobę na dobę (0 = bez limit
 VOICE_LIVE_BARGEIN_SECONDS = 1.0
 # Wypowiedź krótsza niż to ignorujemy (kaszlnięcie, "mhm") — nie ma czego słuchać.
 VOICE_LIVE_MIN_SECONDS = 0.8
-# Twardy sufit pojedynczej wypowiedzi; dalsze ramki są odrzucane (sufit pamięci).
+# Twardy sufit pojedynczej wypowiedzi; pełny bufor idzie od razu do transkrypcji,
+# a dalsza mowa otwiera nowy.
 VOICE_LIVE_MAX_SECONDS = 30
+# Próg energii (RMS, 16-bit), od którego ramka liczy się jako mowa — zamykanie
+# wypowiedzi i barge-in. Wiele klientów Discorda wysyła pakiety także w przerwach,
+# więc sam pakiet nic nie znaczy. Zmierzone na nagraniu 22.11.2026: cisza ~1,
+# mowa mediana ~2700, 25. percentyl ~510.
+VOICE_LIVE_SPEECH_RMS = 300
 # Ile ostatnich wypowiedzi (wszystkich mówców) tworzy okno kontekstu dla modelu.
 VOICE_LIVE_CONTEXT_UTTERANCES = 12
 # Cały łańcuch STT → model → TTS. Po przekroczeniu odpowiedź jest PORZUCANA:

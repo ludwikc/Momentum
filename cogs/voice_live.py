@@ -216,9 +216,11 @@ class VoiceLive(commands.Cog):
     async def _handle_inner(self, utt: dict, member, can_summon: bool):
         if not transcribe.is_configured():
             return
+        t0 = time.perf_counter()
         text = await self._transcribe(utt)
         if not text:
             return
+        stt_s = time.perf_counter() - t0
         speaker = member.display_name if member else utt["name"]
         self._window.append({
             "author_id": utt["user_id"] or 0,
@@ -234,6 +236,9 @@ class VoiceLive(commands.Cog):
             logger.info("Wake word from %s ignored — still answering the previous one",
                         speaker)
             return
+        logger.info("Live wake word: %.1fs utterance (%.1fs voiced, closed by %s), STT %.1fs",
+                    utt.get("seconds", 0), utt.get("voiced_seconds", 0),
+                    utt.get("closed_by", "?"), stt_s)
         async with self._answering:
             await self._answer(text, member, speaker)
 
@@ -273,9 +278,11 @@ class VoiceLive(commands.Cog):
             build_summon_prompt(list(self._window), self.bot.user.id,
                                 direct_mention=True)
         )
+        t0 = time.perf_counter()
         reply = await asyncio.to_thread(
             przywolanie.generate_reply, user_msg, day, False, True
         )
+        logger.info("Live reply: model %.1fs", time.perf_counter() - t0)
         speech = voice_live.strip_for_speech(reply or "")
         if not speech:
             logger.info("Model returned nothing speakable — staying quiet")
@@ -299,7 +306,9 @@ class VoiceLive(commands.Cog):
             return   # the call ended while we were thinking
         vc, sink, _guild = ctx
         try:
+            t0 = time.perf_counter()
             mp3 = await asyncio.to_thread(tts.synthesize, text)
+            logger.info("Live reply: TTS %.1fs", time.perf_counter() - t0)
         except Exception as e:
             if transcribe.is_quota_error(str(e)):
                 logger.error("TTS: OpenAI credits exhausted — voice replies are down")

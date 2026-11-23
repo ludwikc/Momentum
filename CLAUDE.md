@@ -427,6 +427,15 @@ Loose, not commitments (mirrors README):
 
 ## Changelog
 
+**2026-11**
+- **Momentum pisze jak Ludwik na Discordzie** — zwykłe przywołanie
+  (`przywolanie.SYSTEM_PROMPT`) przepisane wg skilla `discord-ludwika`: krótkie
+  reakcje ze słownika Ludwika, jeden konkret zamiast porady, pismo (mała/wielka
+  litera, Ty wielką, bez długiego myślnika, emoji co drugą), lista śladów
+  imitacji. Coaching ma osobną bazę `COACHING_SYSTEM_PROMPT` (dawny głos,
+  bez zmian), wybieraną gdy `coaching=True`; zwykły prompt trzyma formę
+  coachingu, gdy w oknie trwa coachingowa wymiana.
+
 **2026-09**
 - **Momentum mówi — odpowiedzi głosowe na żywo** (`cogs/voice_live.py`; spec:
   `docs/superpowers/specs/2026-09-13-voice-live-momentum-design.md`): w trakcie

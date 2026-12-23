@@ -42,7 +42,7 @@ def _generate_post(system_prompt: str, user_prompt: str) -> str:
     MOMENTUM_MODEL (gpt-5.2) rejects max_tokens/non-default temperature, so we
     send max_completion_tokens from the start and never touch temperature.
     """
-    client = llm.client(timeout=120)
+    client = llm.client(timeout=600 if llm.local() else 120)
     resp = llm.complete(
         client,
         model=MOMENTUM_MODEL,

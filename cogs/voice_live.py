@@ -280,7 +280,8 @@ class VoiceLive(commands.Cog):
         )
         t0 = time.perf_counter()
         reply = await asyncio.to_thread(
-            przywolanie.generate_reply, user_msg, day, False, True
+            przywolanie.generate_reply, user_msg, day, False, True,
+            question=question,
         )
         logger.info("Live reply: model %.1fs", time.perf_counter() - t0)
         speech = voice_live.strip_for_speech(reply or "")

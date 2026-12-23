@@ -15,7 +15,8 @@ import subprocess
 import tempfile
 
 import llm
-from config import OPENAI_TRANSCRIBE_MODEL, OPENAI_SUMMARY_MODEL
+import local_whisper
+from config import LOCAL_SUMMARY_CHUNK_CHARS, OPENAI_TRANSCRIBE_MODEL, OPENAI_SUMMARY_MODEL
 
 logger = logging.getLogger("momentum_bot.transcribe")
 
@@ -27,8 +28,8 @@ _TRANSCRIBE_LANGUAGE = "pl"  # sessions are in Polish; the hint improves accurac
 
 
 def is_configured() -> bool:
-    """True when an OpenAI API key is available."""
-    return bool(os.getenv("OPENAI_API_KEY"))
+    """True when transcription can run: local Whisper, or an OpenAI API key."""
+    return local_whisper.enabled() or bool(os.getenv("OPENAI_API_KEY"))
 
 
 # Wyczerpane środki wyglądają jak zwykły 429, ale NIE są przejściowe: retry nic
@@ -85,6 +86,11 @@ def transcribe_words(audio_path: str) -> tuple[str, list[dict]]:
     timestamps need ``response_format="verbose_json"``, which only ``whisper-1``
     supports; the timeline matches the diarization sidecar (both start at t=0).
     """
+    if local_whisper.enabled():
+        text, words = local_whisper.transcribe_words(audio_path, _TRANSCRIBE_LANGUAGE)
+        logger.info("Transcribed locally %s (%d chars, %d words)",
+                    os.path.basename(audio_path), len(text), len(words))
+        return text, words
     compressed = _compress_for_upload(audio_path)
     try:
         size = os.path.getsize(compressed)
@@ -196,21 +202,60 @@ _SUMMARY_SYSTEM_PROMPT = (
 )
 
 
+def split_transcript(text: str, limit: int) -> list[str]:
+    """Split on speaker turns (blank lines) into parts of at most ``limit`` chars."""
+    parts: list[str] = []
+    current = ""
+    for block in text.split("\n\n"):
+        while len(block) > limit:
+            if current:
+                parts.append(current)
+                current = ""
+            parts.append(block[:limit])
+            block = block[limit:]
+        if current and len(current) + len(block) + 2 > limit:
+            parts.append(current)
+            current = block
+        else:
+            current = f"{current}\n\n{block}" if current else block
+    if current:
+        parts.append(current)
+    return parts
+
+
+def _ask_summary(client, prompt: str) -> str:
+    resp = llm.complete(
+        client,
+        model=OPENAI_SUMMARY_MODEL,
+        messages=[
+            {"role": "system", "content": _SUMMARY_SYSTEM_PROMPT},
+            {"role": "user", "content": prompt},
+        ],
+        temperature=0.3,
+    )
+    return (resp.choices[0].message.content or "").strip()
+
+
 def summarize(transcript: str, channel_name: str | None = None) -> str:
     """Summarize a transcript into Polish Markdown notes. Blocking."""
     if not transcript.strip():
         return ""
     context = f"Nagranie z kanału #{channel_name}.\n\n" if channel_name else ""
-    resp = llm.complete(
-        llm.client(),
-        model=OPENAI_SUMMARY_MODEL,
-        messages=[
-            {"role": "system", "content": _SUMMARY_SYSTEM_PROMPT},
-            {"role": "user", "content": f"{context}Transkrypcja:\n\n{transcript}"},
-        ],
-        temperature=0.3,
-    )
-    summary = (resp.choices[0].message.content or "").strip()
+    parts = [transcript]
+    if llm.local():
+        parts = split_transcript(transcript, LOCAL_SUMMARY_CHUNK_CHARS)
+    client = llm.client(timeout=600) if llm.local() else llm.client()
+    if len(parts) > 1:
+        # Longer than the local context: note each part, then merge the notes.
+        notes = [
+            _ask_summary(client, f"{context}Część {i} z {len(parts)}. Transkrypcja:\n\n{part}")
+            for i, part in enumerate(parts, 1)
+        ]
+        prompt = (f"{context}Notatki z kolejnych części jednego spotkania. Połącz je w jedno "
+                  "podsumowanie bez powtórzeń:\n\n" + "\n\n".join(notes))
+    else:
+        prompt = f"{context}Transkrypcja:\n\n{transcript}"
+    summary = _ask_summary(client, prompt)
     logger.info("Summarized transcript (%d chars in, %d chars out)",
                 len(transcript), len(summary))
     return summary

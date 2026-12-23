@@ -1,3 +1,5 @@
+import os
+
 # config.py
 # Channel IDs
 DAILY_CALL_CHANNEL_ID = 1120658406160732160  # Channel for daily calls
@@ -70,7 +72,8 @@ DIARIZATION_GAP_FRAMES = 25
 # --- Momentum mówi: odpowiedzi głosowe na żywo (cogs/voice_live.py) ---
 # Działa wyłącznie w trakcie nagrania prowadzonego przez cogs/voicerecord.py —
 # pożycza jego połączenie głosowe i jego sink, nie zarządza własnym.
-VOICE_LIVE_ENABLED = True
+# MOMENTUM_VOICE_LIVE=off w .env wyłącza ją na danej maszynie (np. gdy TTS nie działa).
+VOICE_LIVE_ENABLED = os.getenv("MOMENTUM_VOICE_LIVE", "on").strip().lower() != "off"
 # Słowo-klucz musi paść w pierwszych N słowach wypowiedzi (konwencja "Hey Siri").
 # Luźniejsza reguła (jak summon.is_summon, które łapie "momentum" gdziekolwiek)
 # oznaczałaby, że bot odzywa się NA GŁOS przy każdej wzmiance o sobie w rozmowie —
@@ -163,6 +166,13 @@ MOMENTUM_TRANSCRIPT_MAX_TOKENS = 1500  # grounded answers run longer; also share
 MOMENTUM_TRANSCRIPT_LIST_DAYS = 30     # default lookback when listing meetings
 MOMENTUM_TRANSCRIPT_MAX_CHARS = 80000  # cap a single transcript fed back to the model
                                        # (~1h ≈ 29k chars; fits a full 120-min call)
+# Local model (llm.local()): Ollama runs with a 32k-token context that also has to hold
+# the prompt and the reply, and silently drops the start of anything longer.
+LOCAL_TRANSCRIPT_MAX_CHARS = 45000
+LOCAL_TRANSCRIPT_LIST_LIMIT = 15
+LOCAL_TEMPERATURE = 0.6
+LOCAL_FACT_TEMPERATURE = 0.2  # komendy, godziny, kwoty: bez fantazji
+LOCAL_SUMMARY_CHUNK_CHARS = 40000
 MOMENTUM_TOOL_ROUNDS = 4               # max list/read tool round-trips per summon
 
 # Powitania na kanale Deep Work (cogs.queue_cog). Bot wita wchodzących raz dziennie

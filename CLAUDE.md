@@ -180,6 +180,9 @@ Loaded from `.env` via `load_dotenv()` (token also read from `private.py`).
 | `GDRIVE_SA_JSON` | gdrive.py | Path to the service-account JSON key |
 | `GDRIVE_FOLDER_ID` | gdrive.py | Destination folder in the Shared Drive |
 | `OPENAI_API_KEY` | transcribe.py | Enables transcription + summary |
+| `MOMENTUM_LLM_PROVIDER` / `MOMENTUM_OLLAMA_MODEL` | llm.py | `openai` (default) or `ollama` + local model name (Atlas: `qwen3.5:9b`) |
+| `MOMENTUM_STT_PROVIDER` | local_whisper.py | `openai` (default) or `mlx` (local Whisper, Apple Silicon only) |
+| `MOMENTUM_VOICE_LIVE` | config.py | `off` disables spoken replies on this machine (TTS still needs OpenAI) |
 | `DEBUG_ASYNCIO` | main.py | Optional asyncio debug mode |
 
 All of `GDRIVE_*` / `OPENAI_API_KEY` are optional — the recording pipeline degrades gracefully
@@ -223,6 +226,16 @@ classify with `transcribe.is_quota_error()`.
 first N words — deliberately stricter than `summon.is_summon`, which matches anywhere; on voice a
 mid-sentence mention would make the bot talk over the room), `strip_for_speech()` (drops `<@id>`
 tokens, markdown, code blocks, URLs → "link"; trims on a sentence boundary), `pcm_to_wav()`.
+
+**Local model (`MOMENTUM_LLM_PROVIDER=ollama`)** — `przywolanie._reply_via_local` gives the model
+no tools; code picks the context instead. `local_persona.py` (short persona, example turns, server
+`FACTS` keyed by regex, `tidy()`), `local_router.py` (crisis reply, meeting lookup, checks for
+invented commands and numbers), `kb_local.py` (BM25 over `data/knowledge.jsonl`, used in coaching),
+`local_whisper.py` (mlx-whisper in a child process). **When you add or change a member command,
+update `local_persona.FACTS`**: commands missing there are rejected as invented. Check replies with
+`scripts/eval_local.py`. Runbook and move to Atlas: `Momentum-Atlas.md`, `deploy/atlas/`.
+Run all tests with `venv/bin/python -m pytest -q` from the repo root (`discover tests` skips the
+root-level `*_test.py`).
 
 ---
 
@@ -426,6 +439,14 @@ Loose, not commitments (mirrors README):
 ---
 
 ## Changelog
+
+**2026-12**
+- **Momentum na modelu lokalnym (Atlas)** — opcjonalny tryb Ollama (`qwen3.5:9b`) z lokalnym
+  Whisperem i wyszukiwaniem lekcji bez embeddingów. Mały model wołał narzędzia zawodnie i zmyślał
+  komendy, godziny oraz treść spotkań, więc fakty dobiera kod, a odpowiedź z nieistniejącą komendą
+  albo liczbą spoza faktów jest poprawiana lub zastępowana czystym faktem. Na wiadomość wskazującą
+  na kryzys odpowiada stały tekst z numerami pomocy, w obu trybach, przed limitami i modelem.
+  Produkcja nadal działa na mikrusie.
 
 **2026-11**
 - **Momentum pisze jak Ludwik na Discordzie** — zwykłe przywołanie

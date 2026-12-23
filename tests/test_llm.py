@@ -83,7 +83,26 @@ class LocalWorkflowTests(unittest.IsolatedAsyncioTestCase):
         from cogs import przywolanie as p
         with (patch.object(p, "_KB_AVAILABLE", True),
               patch.object(p, "MOMENTUM_KB_ENABLED", True),
+              patch.object(p, "_lesson_keywords", return_value="nawyk"),
+              patch.object(p.kb_local, "search", return_value=[]),
               patch.object(p, "_chat") as chat):
-            chat.return_value.choices = [Mock(message=Mock(tool_calls=[], content="guess"))]
-            result = p._reply_via_chat(Mock(), "Coaching", "2026-12-23", coaching=True)
+            result = p._generate_reply("Coaching", "2026-12-23", coaching=True)
             self.assertIn("bazy lekcji", result)
+            chat.assert_not_called()
+
+    @patch.dict(os.environ, {"MOMENTUM_LLM_PROVIDER": "ollama"}, clear=True)
+    async def test_crisis_never_reaches_the_model(self):
+        from cogs import przywolanie as p
+        with patch.object(p.llm, "client") as client:
+            result = p._generate_reply("okno", "2026-12-23", question="Momentum, nie mam już siły żyć")
+        self.assertEqual(result, p.local_router.CRISIS_REPLY)
+        client.assert_not_called()
+
+    @patch.dict(os.environ, {"MOMENTUM_LLM_PROVIDER": "ollama"}, clear=True)
+    async def test_invented_command_is_never_sent(self):
+        from cogs import przywolanie as p
+        reply = Mock(choices=[Mock(message=Mock(tool_calls=None, content="wpisz /pogoda"))])
+        with patch.object(p, "_chat", return_value=reply) as chat:
+            result = p._generate_reply("okno", "2026-12-23", question="jaka pogoda?")
+        self.assertNotIn("/pogoda", result)
+        self.assertEqual(chat.call_count, 2)

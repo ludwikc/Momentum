@@ -9,6 +9,7 @@ import sys
 import os
 
 from config import MOMENTUM_BOT_ID
+from opus_loader import ensure_opus
 
 # Configure logging
 logging.basicConfig(
@@ -20,6 +21,8 @@ logging.basicConfig(
     ]
 )
 logger = logging.getLogger("momentum_bot")
+
+ensure_opus()
 
 # Set up asyncio debug if needed
 if os.environ.get('DEBUG_ASYNCIO'):

@@ -30,9 +30,16 @@ from discord import app_commands
 from discord.ext import commands
 
 import db
+import kb_local
 import llm
+import local_persona
+import local_router
 import transcripts
 from config import (
+    LOCAL_FACT_TEMPERATURE,
+    LOCAL_TEMPERATURE,
+    LOCAL_TRANSCRIPT_LIST_LIMIT,
+    LOCAL_TRANSCRIPT_MAX_CHARS,
     MOMENTUM_COACHING_MONTHLY_LIMIT,
     MOMENTUM_COACHING_OFFER_COOLDOWN_S,
     MOMENTUM_COACHING_OFFER_ENABLED,
@@ -55,7 +62,9 @@ from config import (
     MOMENTUM_TOOL_ROUNDS,
     MOMENTUM_USE_RESPONSES,
 )
+from greetings import WEEKDAYS_PL
 from summon import (
+    COACHING_OFFER_SENTINEL,
     DailyRateLimiter,
     build_multimodal_content,
     build_summon_prompt,
@@ -566,7 +575,10 @@ _TOOLS = [
 # Knowledge-base search (see db.search_knowledge + scripts/knowledge_schema.sql).
 # Appended only when enabled, so MOMENTUM_KB_ENABLED actually hides the tool from
 # the model when off.
-_KB_AVAILABLE = MOMENTUM_KB_ENABLED and bool(os.getenv("OPENAI_API_KEY"))
+# Local mode searches data/knowledge.jsonl directly, so it needs no API key.
+_KB_AVAILABLE = MOMENTUM_KB_ENABLED and (
+    kb_local.available() if llm.local() else bool(os.getenv("OPENAI_API_KEY"))
+)
 if _KB_AVAILABLE:
     _TOOLS.append({
         "type": "function",
@@ -595,6 +607,27 @@ if _KB_AVAILABLE:
     })
 
 
+def _weekday(day: str) -> str:
+    """Polish weekday for a 'YYYY-MM-DD…' string ('' when unparsable)."""
+    try:
+        return WEEKDAYS_PL.get(datetime.strptime(day[:10], "%Y-%m-%d").weekday(), "")
+    except (TypeError, ValueError):
+        return ""
+
+
+def _format_lessons(rows: list[dict]) -> str:
+    if not rows:
+        return "Brak trafień w bazie wiedzy."
+    parts = []
+    for row in rows:
+        kat = row.get("kategoria")
+        head = f"Temat: {row.get('temat', '')}"
+        if kat:
+            head += f"  [kategoria: {kat}]"
+        parts.append(f"{head}\nTreść: {row.get('tresc', '')}")
+    return "\n\n---\n\n".join(parts)
+
+
 def _run_tool(name: str, args: dict) -> str:
     """Execute a transcript tool-call and return a string result for the model."""
     if name == "lista_spotkan":
@@ -602,6 +635,12 @@ def _run_tool(name: str, args: dict) -> str:
         items = transcripts.list_transcripts(within_days=dni)
         if not items:
             return "Brak zapisanych spotkań w tym okresie."
+        if llm.local():
+            return "\n".join(
+                f"{_weekday(m['data'])} {m['data']} | {m['kanal']} | "
+                f"{', '.join(m['uczestnicy'])} | id: {m['id']}"
+                for m in items[:LOCAL_TRANSCRIPT_LIST_LIMIT]
+            )
         return json.dumps(items, ensure_ascii=False)
     if name == "czytaj_spotkanie":
         tid = args.get("id")
@@ -614,11 +653,12 @@ def _run_tool(name: str, args: dict) -> str:
             if not filtered:
                 return f"W tym spotkaniu nie znalazłem wypowiedzi osoby '{osoba}'."
             body = filtered
-        if len(body) > MOMENTUM_TRANSCRIPT_MAX_CHARS:
+        limit = LOCAL_TRANSCRIPT_MAX_CHARS if llm.local() else MOMENTUM_TRANSCRIPT_MAX_CHARS
+        if len(body) > limit:
             full = len(body)
             body = (
-                body[:MOMENTUM_TRANSCRIPT_MAX_CHARS]
-                + f"\n\n[UWAGA: to tylko pierwsze {MOMENTUM_TRANSCRIPT_MAX_CHARS} z {full} "
+                body[:limit]
+                + f"\n\n[UWAGA: to tylko pierwsze {limit} z {full} "
                 "znaków transkrypcji. Jeśli nie znajdujesz tu szukanej treści, powiedz, że "
                 "masz tylko jej fragment — nie twierdź, że czegoś nie powiedziano.]"
             )
@@ -627,6 +667,10 @@ def _run_tool(name: str, args: dict) -> str:
         pytanie = (args.get("pytanie") or "").strip()
         if not pytanie:
             return "Nie podano pytania do wyszukania w bazie wiedzy."
+        if llm.local():
+            rows = kb_local.search(pytanie, MOMENTUM_KB_MATCH_COUNT)
+            logger.info("szukaj_w_bazie (lokalnie): %d trafień", len(rows))
+            return _format_lessons(rows)
         try:
             from openai import OpenAI
 
@@ -644,16 +688,7 @@ def _run_tool(name: str, args: dict) -> str:
         except Exception:
             logger.exception("szukaj_w_bazie: błąd embeddingu/zapytania do bazy wiedzy")
             return "Nie udało się przeszukać bazy wiedzy (błąd techniczny)."
-        if not rows:
-            return "Brak trafień w bazie wiedzy."
-        parts = []
-        for row in rows:
-            kat = row.get("kategoria")
-            head = f"Temat: {row.get('temat', '')}"
-            if kat:
-                head += f"  [kategoria: {kat}]"
-            parts.append(f"{head}\nTreść: {row.get('tresc', '')}")
-        return "\n\n---\n\n".join(parts)
+        return _format_lessons(rows)
     return f"Nieznane narzędzie: {name}"
 
 
@@ -689,7 +724,7 @@ def _create_completion(client, base_kwargs: dict, max_tokens: int):
 
 
 def _chat(client, messages: list, *, max_tokens: int, with_tools: bool, tool_choice=None,
-          tools: list | None = None):
+          tools: list | None = None, temperature: float | None = None):
     """One chat completion, adapting once to what MOMENTUM_MODEL accepts.
 
     gpt-5-class models reason at ``reasoning_effort`` (kept low for latency) and
@@ -710,12 +745,9 @@ def _chat(client, messages: list, *, max_tokens: int, with_tools: bool, tool_cho
         if tool_choice is not None:
             base["tool_choice"] = tool_choice
     if llm.local():
-        if tool_choice:
-            # Ollama may ignore tool_choice. Offer only the requested tool
-            # and check the response before accepting a coaching answer.
-            name = base.pop("tool_choice")["function"]["name"]
-            base["tools"] = [t for t in base["tools"] if t["function"]["name"] == name]
-        return llm.complete(client, **base, max_tokens=max_tokens, temperature=0.4)
+        base.pop("tool_choice", None)  # Ollama may ignore it; callers must not rely on it
+        return llm.complete(client, **base, max_tokens=max_tokens,
+                            temperature=LOCAL_TEMPERATURE if temperature is None else temperature)
     while True:
         try:
             return _create_completion(client, base, max_tokens)
@@ -885,14 +917,6 @@ def _reply_via_chat(client, user_msg: str, today_str: str, coaching: bool,
         messages.append({"role": "system", "content": DIRECT_ENGAGE_INSTRUCTION})
     if offer_coaching:
         messages.append({"role": "system", "content": COACHING_OFFER_INSTRUCTION})
-    if llm.local() and image_urls:
-        user_msg += (
-            "\n\nOdpowiedz na pytanie o załączony obraz. Najpierw opisz konkretnie, "
-            "co na nim widzisz. Jeśli obraz jest nieczytelny, powiedz to. Nie zgaduj."
-        )
-    if llm.local() and not _KB_AVAILABLE:
-        messages.append({"role": "system", "content":
-            "Baza lekcji jest niedostępna. Nie wywołuj szukaj_w_bazie ani nie powołuj się na lekcje."})
     messages.append({"role": "user", "content": build_multimodal_content(user_msg, image_urls)})
 
     # Force the knowledge-base lookup on the first round in coaching mode.
@@ -908,10 +932,6 @@ def _reply_via_chat(client, user_msg: str, today_str: str, coaching: bool,
             tool_choice = {"type": "function", "function": {"name": "szukaj_w_bazie"}}
         resp = _chat(client, messages, max_tokens=cap, with_tools=True, tool_choice=tool_choice)
         msg = resp.choices[0].message
-        if llm.local() and tool_choice and not any(
-            t.function.name == "szukaj_w_bazie" for t in msg.tool_calls or []
-        ):
-            return "Nie udało mi się sięgnąć do bazy lekcji. Spróbuj ponownie za chwilę."
         if not msg.tool_calls:
             content = (msg.content or "").strip()
             if content or resp.choices[0].finish_reason != "length":
@@ -968,9 +988,124 @@ def _reply_via_chat(client, user_msg: str, today_str: str, coaching: bool,
     return (resp.choices[0].message.content or "").strip()
 
 
+def _lesson_keywords(client, user_msg: str) -> str:
+    """Search terms for the lesson base: the model names the topic + synonyms."""
+    resp = llm.complete(
+        client, max_tokens=80, temperature=0,
+        messages=[
+            {"role": "system", "content": (
+                "Z rozmowy wyłuskaj temat, z którym ostatnia osoba potrzebuje pomocy. "
+                "Zwróć tylko 8-10 polskich słów kluczowych i synonimów po spacji, bez imion. "
+                "Przykład: odkładanie prokrastynacja trudne zadanie pierwszy krok działanie"
+            )},
+            {"role": "user", "content": user_msg},
+        ],
+    )
+    return (resp.choices[0].message.content or "").strip()
+
+
+def _meeting_note(question: str, today_str: str) -> str:
+    """Transcript of the meeting being asked about, or "" for other questions.
+
+    Looked up in code: a small model invents what was said instead of calling
+    the transcript tools.
+    """
+    if not local_router.is_meeting_question(question):
+        return ""
+    today = datetime.strptime(today_str, "%Y-%m-%d").date()
+    items = transcripts.list_transcripts(today=today)
+    meeting, day = local_router.pick_meeting(question, items, today)
+    if meeting is None:
+        when = f" z {day.isoformat()}" if day else ""
+        return (f"Nie masz transkrypcji spotkania{when}. Napisz to wprost, jednym zdaniem. "
+                "Nie zgaduj, co się na nim działo.")
+    speaker = local_router.asked_speaker(question, meeting["uczestnicy"])
+    args = {"id": meeting["id"], **({"osoba": speaker} if speaker else {})}
+    logger.info("Pytanie o spotkanie, transkrypcja: %s", meeting["id"])
+    return (
+        f"TRANSKRYPCJA: {_weekday(meeting['data'])} {meeting['data']}, {meeting['kanal']}, "
+        f"uczestnicy: {', '.join(meeting['uczestnicy'])}"
+        f"{', tylko wypowiedzi: ' + speaker if speaker else ''}\n\n"
+        f"{_run_tool('czytaj_spotkanie', args)}\n\nKONIEC TRANSKRYPCJI.\n"
+        f"Pytanie: {question}\n"
+        "Odpowiedz w 2-4 naturalnych zdaniach, z konkretami z transkrypcji i imionami osób, które "
+        "to mówiły. Jeśli czegoś w niej nie ma, powiedz to. Rozpoznawanie mowy robi błędy, więc "
+        "pomiń fragmenty bez sensu."
+    )
+
+
+def _reply_via_local(client, user_msg: str, today_str: str, coaching: bool,
+                     force_engage: bool = False, offer_coaching: bool = False,
+                     image_urls: list[str] | None = None, question: str = "") -> str:
+    """One reply from a small local model (see local_persona.py).
+
+    No tools: code decides what the model needs (meeting transcript, server
+    facts, lessons) and puts it under the conversation. The model only talks.
+    That is more reliable than tool calls at this size, and much faster, because
+    this model family re-reads the whole prompt for every new message.
+    """
+    own_words = local_router.last_speaker_text(user_msg) or question
+    notes = [f"Dzisiaj jest {_weekday(today_str)}, {today_str}."]
+    cap = MOMENTUM_MAX_TOKENS
+    offer = False
+    facts = ""
+    if coaching:
+        lessons = kb_local.search(_lesson_keywords(client, user_msg), MOMENTUM_KB_MATCH_COUNT)
+        if not lessons:
+            return "Nie udało mi się sięgnąć do bazy lekcji. Spróbuj ponownie za chwilę."
+        logger.info("Coaching lokalny, lekcje: %s", [r.get("id") for r in lessons])
+        messages = [{"role": "system", "content": local_persona.LOCAL_COACHING_PROMPT}]
+        notes.append("LEKCJE (materiał dla Ciebie, nie wspominaj o nich):\n" + _format_lessons(lessons))
+        notes.append("Odpowiedz na prośbę o coaching: najwyżej 4 krótkie zdania i jeden mały ruch na dziś.")
+    else:
+        messages = [{"role": "system", "content": local_persona.LOCAL_SYSTEM_PROMPT},
+                    *local_persona.example_messages()]
+        meeting = _meeting_note(question, today_str)
+        facts = "" if meeting else local_persona.facts_for(local_router.fold(question))
+        if meeting:
+            notes.append(meeting)
+            cap = MOMENTUM_TRANSCRIPT_MAX_TOKENS
+        elif facts:
+            notes.append(facts)
+        elif local_router.is_advice(question) or local_router.is_struggle(own_words):
+            offer = offer_coaching and local_router.is_struggle(own_words)
+            # No lesson here: on raw chat the search too often lands off topic
+            # (a pay rise pulled in a saving lesson). Coaching mode uses them.
+            notes.append("Ktoś mówi o swojej trudności albo prosi o radę. Odpowiedz jednym, dwoma "
+                         "zdaniami dokładnie o jego sprawie: po ludzku i z jednym małym, zwyczajnym "
+                         "krokiem na dziś. Bez metafor.")
+        if force_engage:
+            notes.append("Zwrócono się wprost do Ciebie, więc odpowiadasz. Bez [CISZA].")
+        if image_urls:
+            notes.append("Do wiadomości dołączono obraz. Odpowiedz na podstawie tego, co na nim "
+                         "widać. Nieczytelny? Powiedz to. Nie zgaduj.")
+    prompt = f"{user_msg}\n\n" + "\n\n".join(notes)
+    messages.append({"role": "user", "content": build_multimodal_content(prompt, image_urls)})
+
+    for _ in range(2):
+        msg = _chat(client, messages, max_tokens=cap, with_tools=False,
+                    temperature=LOCAL_FACT_TEMPERATURE if facts else None).choices[0].message
+        reply = local_router.drop_self_ping(local_persona.tidy(msg.content), user_msg)
+        made_up = [f"/{c}" for c in local_router.unknown_commands(reply)]
+        if facts:
+            made_up += local_router.ungrounded_numbers(reply, f"{facts}\n{user_msg}")
+            key = local_persona.key_command(local_router.fold(question))
+            if key and key not in reply and not made_up:
+                break  # the answer leaves out how to do it: give the plain fact
+        if not made_up:
+            return f"{COACHING_OFFER_SENTINEL}\n{reply}" if offer and reply else reply
+        logger.info("Model zmyślił %s", made_up)
+        messages.append({"role": "assistant", "content": reply})
+        messages.append({"role": "user", "content": (
+            f"Tego nie ma: {', '.join(made_up)}. Napisz tę odpowiedź od nowa, bez tego.")})
+    if facts:
+        return local_persona.plain_fact(local_router.fold(question))
+    return "Nie mam takiej komendy. Wpisz / na czacie, to zobaczysz wszystkie moje 🙂"
+
+
 def _generate_reply(user_msg: str, today_str: str, coaching: bool = False,
                     force_engage: bool = False, offer_coaching: bool = False,
-                    image_urls: list[str] | None = None) -> str:
+                    image_urls: list[str] | None = None, question: str = "") -> str:
     """Generate the summon reply. Blocking — run via asyncio.to_thread.
 
     Ollama uses Chat Completions. For OpenAI, MOMENTUM_USE_RESPONSES selects
@@ -991,10 +1126,17 @@ def _generate_reply(user_msg: str, today_str: str, coaching: bool = False,
     model actually sees the images. Default None keeps the plain-text path
     byte-for-byte unchanged.
     """
+    if local_router.is_crisis(question):
+        return local_router.CRISIS_REPLY
     if coaching and MOMENTUM_KB_ENABLED and not _KB_AVAILABLE:
         return "Coaching jest chwilowo niedostępny. Brakuje dostępu do bazy lekcji."
     client = llm.client()
-    if MOMENTUM_USE_RESPONSES and not llm.local():
+    if llm.local():
+        return _reply_via_local(
+            client, user_msg, today_str, coaching, force_engage, offer_coaching,
+            image_urls, question,
+        )
+    if MOMENTUM_USE_RESPONSES:
         return _reply_via_responses(
             client, user_msg, today_str, coaching, force_engage, offer_coaching,
             image_urls,
@@ -1205,6 +1347,13 @@ class Przywolanie(commands.Cog):
             if not summoned:
                 return
 
+            # A person in crisis gets the same safe answer every time: before
+            # any limit, and never written by a model.
+            if local_router.is_crisis(message.content):
+                logger.warning("Wiadomość kryzysowa na kanale %s", message.channel.id)
+                await _send_reply(message.channel.send, local_router.CRISIS_REPLY)
+                return
+
             # Check before charging the daily allowance.
             if not llm.configured():
                 logger.warning("Momentum przywołany, ale brak OPENAI_API_KEY — pomijam")
@@ -1323,7 +1472,7 @@ class Przywolanie(commands.Cog):
             async with message.channel.typing():
                 reply = await asyncio.to_thread(
                     _generate_reply, user_msg, _today_key(), coaching, direct_mention,
-                    offer_eligible, image_urls,
+                    offer_eligible, image_urls, message.clean_content,
                 )
             logger.info(
                 "Momentum odpowiedział w %.1fs (coaching=%s)",
@@ -1392,10 +1541,14 @@ class Przywolanie(commands.Cog):
     ):
         # Explicit coaching path: always grounds in the knowledge base
         # (_generate_reply(..., coaching=True) forces a szukaj_w_bazie lookup).
-        if not os.getenv("OPENAI_API_KEY"):
+        if not llm.configured() or (MOMENTUM_KB_ENABLED and not _KB_AVAILABLE):
             await interaction.response.send_message(
                 "Coaching jest chwilowo niedostępny.", ephemeral=True
             )
+            return
+
+        if local_router.is_crisis(temat or ""):
+            await interaction.response.send_message(local_router.CRISIS_REPLY, ephemeral=True)
             return
 
         is_owner = interaction.user.id == MOMENTUM_OWNER_ID

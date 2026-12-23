@@ -3,12 +3,12 @@ from discord.ext import commands
 from discord import app_commands
 import asyncio
 import logging
-import os
 import random
 from collections import deque
 from datetime import datetime
 
 import db
+import llm
 from config import (
     MOMENTUM_GREETING_LLM_ENABLED,
     MOMENTUM_GREETING_MAX_UNANSWERED,
@@ -52,9 +52,7 @@ def _call_greeting_llm(prompt: str) -> str:
     model's hidden reasoning tokens (see the note at config.MOMENTUM_MAX_TOKENS),
     so it keeps headroom above the ~2-sentence reply rather than the bare minimum.
     """
-    from openai import OpenAI
-
-    client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
+    client = llm.client(timeout=MOMENTUM_GREETING_TIMEOUT_S)
     model = MOMENTUM_GREETING_MODEL or MOMENTUM_MODEL
     kwargs = {
         "model": model,
@@ -64,9 +62,19 @@ def _call_greeting_llm(prompt: str) -> str:
         ],
         "max_completion_tokens": 300,
     }
-    if MOMENTUM_REASONING_EFFORT:
+    if llm.local():
+        # The bot already adds the name and greeting. Keep the local model
+        # focused on a single question and avoid repeating personal details.
+        kwargs["messages"][0]["content"] = (
+            "Napisz po polsku jedno krótkie pytanie do osoby, która właśnie zaczyna "
+            "sesję pracy w skupieniu. Zapytaj o pierwszy krok lub cel. Maksymalnie "
+            "12 słów. Pomiń powitanie, imię, dzień tygodnia, godzinę i emoji. "
+            "Zwróć wyłącznie pytanie."
+        )
+        kwargs["temperature"] = 0.4
+    elif MOMENTUM_REASONING_EFFORT:
         kwargs["reasoning_effort"] = MOMENTUM_REASONING_EFFORT
-    resp = client.chat.completions.create(**kwargs)
+    resp = llm.complete(client, **kwargs)
     return (resp.choices[0].message.content or "").strip()
 
 
@@ -150,15 +158,20 @@ class QueueCog(commands.Cog):
 
     async def _generate_greeting(self, member) -> str | None:
         """LLM greeting with a hard timeout; None on disabled/no-key/error/empty."""
-        if not MOMENTUM_GREETING_LLM_ENABLED or not os.getenv("OPENAI_API_KEY"):
+        if not MOMENTUM_GREETING_LLM_ENABLED or not llm.configured():
             return None
         now = _warsaw_now()
-        prompt = build_greeting_prompt(
-            member.display_name,
-            WEEKDAYS_PL.get(now.weekday(), ""),
-            now.strftime("%H:%M"),
-            list(self.recent_greetings),
-        )
+        if llm.local():
+            prompt = "Zadaj pytanie."
+            if self.recent_greetings:
+                prompt += "\nUnikaj powtórzeń tych pytań:\n" + "\n".join(self.recent_greetings)
+        else:
+            prompt = build_greeting_prompt(
+                member.display_name,
+                WEEKDAYS_PL.get(now.weekday(), ""),
+                now.strftime("%H:%M"),
+                list(self.recent_greetings),
+            )
         try:
             text = await asyncio.wait_for(
                 asyncio.to_thread(_call_greeting_llm, prompt),

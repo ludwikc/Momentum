@@ -8,21 +8,21 @@ i przygotowuje SZKICE wiadomości; nic nie trafia na serwer bez kliknięcia
 ([CISZA], "nie wyręczam") — stąd własny system prompt zamiast tego z
 cogs.przywolanie.
 
-Transport OpenAI: reuse _chat z cogs.przywolanie (świadomy import — dzieli
+Transport czatu: reuse _chat z cogs.przywolanie (świadomy import — dzieli
 cache param-compat i obsługę modeli reasoningowych; kopiowanie tej logiki
 byłoby gorsze). Pętla jest asynchroniczna, bo narzędzia to Discord I/O;
-blokujący call OpenAI idzie przez asyncio.to_thread — odwrotnie niż w
+blokujący call modelu idzie przez asyncio.to_thread — odwrotnie niż w
 przywołaniach, gdzie narzędzia są synchroniczne.
 """
 import asyncio
 import json
 import logging
-import os
 
 import discord
 from discord import app_commands
 from discord.ext import commands
 
+import llm
 from config import (
     ADMIN_TASK_CONTEXT_MESSAGES,
     ADMIN_TASK_MAX_TOKENS,
@@ -283,9 +283,7 @@ class AdminTask(commands.Cog):
         return f"Nieznane narzędzie: {name}"
 
     async def _run_agent(self, user_msg: str) -> tuple[str, list[dict]]:
-        from openai import OpenAI  # lazy, jak w cogs.przywolanie
-
-        client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
+        client = llm.client()
         messages = [
             {"role": "system", "content": ADMIN_SYSTEM_PROMPT},
             {"role": "system", "content": f"Dzisiaj jest {_today_key()}."},
@@ -374,7 +372,7 @@ class AdminTask(commands.Cog):
                 "Ta komenda jest zarezerwowana dla Ludwika.", ephemeral=True
             )
             return
-        if not os.getenv("OPENAI_API_KEY"):
+        if not llm.configured():
             await interaction.response.send_message(
                 "Tryb wykonawczy jest chwilowo niedostępny (brak klucza API).",
                 ephemeral=True,

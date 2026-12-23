@@ -8,8 +8,7 @@ gdy ktoś pyta o nagrane spotkanie, model może sięgnąć po zapisane transkryp
 (transcripts/) przez tool-calle ``lista_spotkan``/``czytaj_spotkanie``. Logika
 czysta (trigger, budowa promptu) żyje w ``summon.py``.
 
-OpenAI jest wołane tym samym wzorcem co ``transcribe.py``: synchroniczny klient
-budowany z OPENAI_API_KEY, wywoływany przez ``asyncio.to_thread`` (sieć blokuje).
+Synchroniczny klient czatu (OpenAI lub Ollama) działa przez ``asyncio.to_thread``.
 
 Zabezpieczenia (config.MOMENTUM_*):
 - DM-y obsługujemy tylko od właściciela (MOMENTUM_OWNER_ID); wiadomości
@@ -19,6 +18,7 @@ Zabezpieczenia (config.MOMENTUM_*):
   więc zablokowany użytkownik nie kosztuje tokenów.
 """
 import asyncio
+import base64
 import json
 import logging
 import os
@@ -30,6 +30,7 @@ from discord import app_commands
 from discord.ext import commands
 
 import db
+import llm
 import transcripts
 from config import (
     MOMENTUM_COACHING_MONTHLY_LIMIT,
@@ -565,7 +566,8 @@ _TOOLS = [
 # Knowledge-base search (see db.search_knowledge + scripts/knowledge_schema.sql).
 # Appended only when enabled, so MOMENTUM_KB_ENABLED actually hides the tool from
 # the model when off.
-if MOMENTUM_KB_ENABLED:
+_KB_AVAILABLE = MOMENTUM_KB_ENABLED and bool(os.getenv("OPENAI_API_KEY"))
+if _KB_AVAILABLE:
     _TOOLS.append({
         "type": "function",
         "function": {
@@ -621,7 +623,7 @@ def _run_tool(name: str, args: dict) -> str:
                 "masz tylko jej fragment — nie twierdź, że czegoś nie powiedziano.]"
             )
         return body
-    if name == "szukaj_w_bazie":
+    if name == "szukaj_w_bazie" and _KB_AVAILABLE:
         pytanie = (args.get("pytanie") or "").strip()
         if not pytanie:
             return "Nie podano pytania do wyszukania w bazie wiedzy."
@@ -707,6 +709,13 @@ def _chat(client, messages: list, *, max_tokens: int, with_tools: bool, tool_cho
         base["tools"] = _TOOLS if tools is None else tools
         if tool_choice is not None:
             base["tool_choice"] = tool_choice
+    if llm.local():
+        if tool_choice:
+            # Ollama may ignore tool_choice. Offer only the requested tool
+            # and check the response before accepting a coaching answer.
+            name = base.pop("tool_choice")["function"]["name"]
+            base["tools"] = [t for t in base["tools"] if t["function"]["name"] == name]
+        return llm.complete(client, **base, max_tokens=max_tokens, temperature=0.4)
     while True:
         try:
             return _create_completion(client, base, max_tokens)
@@ -876,6 +885,14 @@ def _reply_via_chat(client, user_msg: str, today_str: str, coaching: bool,
         messages.append({"role": "system", "content": DIRECT_ENGAGE_INSTRUCTION})
     if offer_coaching:
         messages.append({"role": "system", "content": COACHING_OFFER_INSTRUCTION})
+    if llm.local() and image_urls:
+        user_msg += (
+            "\n\nOdpowiedz na pytanie o załączony obraz. Najpierw opisz konkretnie, "
+            "co na nim widzisz. Jeśli obraz jest nieczytelny, powiedz to. Nie zgaduj."
+        )
+    if llm.local() and not _KB_AVAILABLE:
+        messages.append({"role": "system", "content":
+            "Baza lekcji jest niedostępna. Nie wywołuj szukaj_w_bazie ani nie powołuj się na lekcje."})
     messages.append({"role": "user", "content": build_multimodal_content(user_msg, image_urls)})
 
     # Force the knowledge-base lookup on the first round in coaching mode.
@@ -891,6 +908,10 @@ def _reply_via_chat(client, user_msg: str, today_str: str, coaching: bool,
             tool_choice = {"type": "function", "function": {"name": "szukaj_w_bazie"}}
         resp = _chat(client, messages, max_tokens=cap, with_tools=True, tool_choice=tool_choice)
         msg = resp.choices[0].message
+        if llm.local() and tool_choice and not any(
+            t.function.name == "szukaj_w_bazie" for t in msg.tool_calls or []
+        ):
+            return "Nie udało mi się sięgnąć do bazy lekcji. Spróbuj ponownie za chwilę."
         if not msg.tool_calls:
             content = (msg.content or "").strip()
             if content or resp.choices[0].finish_reason != "length":
@@ -950,10 +971,9 @@ def _reply_via_chat(client, user_msg: str, today_str: str, coaching: bool,
 def _generate_reply(user_msg: str, today_str: str, coaching: bool = False,
                     force_engage: bool = False, offer_coaching: bool = False,
                     image_urls: list[str] | None = None) -> str:
-    """Call OpenAI for the summon reply. Blocking — run via asyncio.to_thread.
+    """Generate the summon reply. Blocking — run via asyncio.to_thread.
 
-    A synchronous client built from OPENAI_API_KEY (imported lazily so an unset
-    key never breaks cog loading). MOMENTUM_USE_RESPONSES picks the transport:
+    Ollama uses Chat Completions. For OpenAI, MOMENTUM_USE_RESPONSES selects
     the Responses API (chained tool rounds, lower latency) or Chat Completions
     (current default). Both run the same tool loop and honour coaching mode
     (forced szukaj_w_bazie on the first round).
@@ -971,10 +991,10 @@ def _generate_reply(user_msg: str, today_str: str, coaching: bool = False,
     model actually sees the images. Default None keeps the plain-text path
     byte-for-byte unchanged.
     """
-    from openai import OpenAI
-
-    client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
-    if MOMENTUM_USE_RESPONSES:
+    if coaching and MOMENTUM_KB_ENABLED and not _KB_AVAILABLE:
+        return "Coaching jest chwilowo niedostępny. Brakuje dostępu do bazy lekcji."
+    client = llm.client()
+    if MOMENTUM_USE_RESPONSES and not llm.local():
         return _reply_via_responses(
             client, user_msg, today_str, coaching, force_engage, offer_coaching,
             image_urls,
@@ -1185,20 +1205,22 @@ class Przywolanie(commands.Cog):
             if not summoned:
                 return
 
-            # No key configured → stay silent (same guard as transcribe.py).
-            # Checked before the daily limit so a no-key no-op never burns a
-            # user's allowance.
-            if not os.getenv("OPENAI_API_KEY"):
+            # Check before charging the daily allowance.
+            if not llm.configured():
                 logger.warning("Momentum przywołany, ale brak OPENAI_API_KEY — pomijam")
                 return
 
             coaching = is_coaching_request(message.content)
+            if coaching and MOMENTUM_KB_ENABLED and not _KB_AVAILABLE:
+                await _send_reply(message.channel.send, "Coaching jest chwilowo niedostępny.")
+                return
             # Only offer coaching on an ordinary summon — an explicit coaching
             # request is already the real thing, no need to ask twice. A fresh
             # offer is also suppressed while a recent one for this (channel,
             # user) is still within the cooldown window.
             offer_eligible = (
                 MOMENTUM_COACHING_OFFER_ENABLED
+                and _KB_AVAILABLE
                 and not coaching
                 and offer_allowed(
                     self._offer_last.get((message.channel.id, message.author.id)),
@@ -1257,7 +1279,18 @@ class Przywolanie(commands.Cog):
                         "Ta funkcja jest na razie dostępna tylko dla Ludwika.",
                     )
                     return
-                image_urls = attached_images
+                if llm.local():
+                    image_urls = []
+                    for attachment in message.attachments:
+                        if attachment.url not in attached_images:
+                            continue
+                        if attachment.size > 10 * 1024 * 1024:
+                            await _send_reply(message.channel.send, "Prześlij obraz do 10 MB.")
+                            return
+                        encoded = base64.b64encode(await attachment.read()).decode("ascii")
+                        image_urls.append(f"data:{attachment.content_type};base64,{encoded}")
+                else:
+                    image_urls = attached_images
                 logger.info(
                     "Przywołanie z %d obrazkiem/obrazkami od admina %s",
                     len(image_urls),

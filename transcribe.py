@@ -1,5 +1,5 @@
 # transcribe.py
-# Transcription + summary for voice recordings, via the OpenAI API.
+# OpenAI transcription and provider-specific summaries for voice recordings.
 #
 # Configure with a single environment variable (see .env):
 #   OPENAI_API_KEY - if unset, is_configured() returns False and the caller
@@ -14,6 +14,7 @@ import re
 import subprocess
 import tempfile
 
+import llm
 from config import OPENAI_TRANSCRIBE_MODEL, OPENAI_SUMMARY_MODEL
 
 logger = logging.getLogger("momentum_bot.transcribe")
@@ -200,8 +201,8 @@ def summarize(transcript: str, channel_name: str | None = None) -> str:
     if not transcript.strip():
         return ""
     context = f"Nagranie z kanału #{channel_name}.\n\n" if channel_name else ""
-    client = _client()
-    resp = client.chat.completions.create(
+    resp = llm.complete(
+        llm.client(),
         model=OPENAI_SUMMARY_MODEL,
         messages=[
             {"role": "system", "content": _SUMMARY_SYSTEM_PROMPT},

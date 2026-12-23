@@ -2,7 +2,7 @@
 ready-to-paste #ogłoszenia announcement summarizing the week's 12:34 meetings.
 
 Data: local transcripts store (transcripts.py). Voice: digest.DIGEST_SYSTEM_PROMPT
-(condensed rewriter-discord patterns). One OpenAI call per digest, off-thread,
+(condensed rewriter-discord patterns). One model call per digest, off-thread,
 same lazy-client pattern as transcribe.py/przywolanie.py. The slash command
 /podsumowanie-tygodnia (owner-only) triggers the same DM on demand — the test
 path that doesn't wait for Friday.
@@ -10,7 +10,6 @@ path that doesn't wait for Friday.
 import asyncio
 import datetime
 import logging
-import os
 
 import discord
 import pytz
@@ -19,6 +18,7 @@ from discord.ext import commands, tasks
 
 import digest
 import transcripts
+import llm
 from config import (
     MOMENTUM_MODEL,
     MOMENTUM_OWNER_ID,
@@ -42,10 +42,9 @@ def _generate_post(system_prompt: str, user_prompt: str) -> str:
     MOMENTUM_MODEL (gpt-5.2) rejects max_tokens/non-default temperature, so we
     send max_completion_tokens from the start and never touch temperature.
     """
-    from openai import OpenAI
-
-    client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"), timeout=120)
-    resp = client.chat.completions.create(
+    client = llm.client(timeout=120)
+    resp = llm.complete(
+        client,
         model=MOMENTUM_MODEL,
         messages=[
             {"role": "system", "content": system_prompt},
@@ -129,7 +128,7 @@ class WeeklyDigest(commands.Cog):
             )
             return "brak spotkań"
 
-        if not os.getenv("OPENAI_API_KEY"):
+        if not llm.configured():
             days = ", ".join(m["data"][:10] for m in meetings)
             await owner.send(
                 f"📋 Piątkowe podsumowanie ({week_label}): mam {len(meetings)} "

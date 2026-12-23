@@ -5,7 +5,7 @@ Two periods:
   * ``--period daily``  — an admin-formatted embed (raw numbers, engaged users,
     topics, health) for the previous 24h. For the admins' eyes.
   * ``--period weekly`` — a community-ready post written in **Ludwik's voice**
-    (via OpenAI, grounded in the week's real activity), for the previous 7 days.
+    (via the chat model, grounded in the week's real activity), for the previous 7 days.
     Ready to copy-paste and publish.
 
 Reads the rotated log set (``bot.log`` + ``bot.log-*`` / ``.gz``) so it keeps
@@ -53,6 +53,7 @@ try:
 except ImportError:
     pass
 
+import llm  # noqa: E402
 from private import DISCORD_TOKEN  # noqa: E402  — Momentum's bot token
 from config import MOMENTUM_USAGE_CHANNEL_ID, MOMENTUM_MODEL  # noqa: E402
 from usage_stats import (  # noqa: E402
@@ -110,21 +111,20 @@ def load_stats(since, until):
 
 
 def generate_weekly_text(stats) -> str:
-    """Ask OpenAI to write the week in Ludwik's voice. Falls back to the plain
+    """Ask the chat model to write the week in Ludwik's voice. Falls back to the plain
     digest if the key is missing or the call fails — a summary still gets posted.
     """
     digest = build_weekly_digest(stats)
-    if not os.getenv("OPENAI_API_KEY"):
+    if not llm.configured():
         print("WARN no OPENAI_API_KEY — posting plain digest instead of narrative",
               file=sys.stderr)
         return digest
     try:
-        from openai import OpenAI
-
-        client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
+        client = llm.client()
         # gpt-5.2 rejects max_tokens/temperature — use the conservative param set
         # directly (same lesson as cogs/przywolanie.py) to avoid a retry round-trip.
-        resp = client.chat.completions.create(
+        resp = llm.complete(
+            client,
             model=MOMENTUM_MODEL,
             messages=[
                 {"role": "system", "content": LUDWIK_VOICE},

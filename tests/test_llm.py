@@ -42,6 +42,13 @@ class LocalChatTests(unittest.TestCase):
         llm.complete(fake, messages=[], model="gpt-4o-mini", temperature=0.3)
         self.assertEqual(fake.chat.completions.create.call_args.kwargs["model"], "local-test")
 
+    def test_chat_model_is_used_only_when_asked_for(self):
+        self.assertEqual(llm.chat_model(), "")
+        fake = Mock()
+        llm.complete(fake, messages=[], model="gpt-5.2", local_model="bielik")
+        self.assertEqual(fake.chat.completions.create.call_args.kwargs["model"], "bielik")
+        self.assertNotIn("local_model", fake.chat.completions.create.call_args.kwargs)
+
     def test_invalid_provider_cannot_silently_send_to_openai(self):
         os.environ["MOMENTUM_LLM_PROVIDER"] = "ollma"
         with self.assertRaises(ValueError):

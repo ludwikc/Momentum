@@ -65,22 +65,22 @@ Key facts:
 
 ## Running & restarting
 
-Production runs on the mikrus VPS (`ssh mikrus`, login as root; host `ula285`) as the systemd
-service **`momentum-bot.service`** — `User=ludwikc`, `WorkingDirectory=/home/ludwikc/Momentum`,
-`ExecStart=/home/ludwikc/Momentum/venv/bin/python3 main.py`, `Restart=on-failure`. The repo is
-owned by user `ludwikc`, so when logged in as root run git via `sudo -u ludwikc git …` (plain
-`git` fails with "dubious ownership"). The bot **must** use the project venv
-(`/home/ludwikc/Momentum/venv`) — system `python3` lacks `discord.ext.voice_recv` and `davey`.
+Since 23.12.2026 production runs on **Atlas** (M1 Pro Mac) as the LaunchAgent
+**`local.atlas.momentum`**, from `/Users/ludwikc/git/Momentum`, branch `main`, with the
+project venv. It needs a logged-in user and a Mac that is awake. `local.atlas.momentum-nightly`
+(23:55) posts usage summaries and rotates `bot.log`.
 
 Deploy after a code change:
 ```bash
-cd /home/ludwikc/Momentum
-sudo -u ludwikc git pull
-venv/bin/python -m py_compile <changed files>
-systemctl restart momentum-bot
-systemctl is-active momentum-bot
-journalctl -u momentum-bot --since "1 minute ago"   # expect "cog initialized", "Synced N commands", no traceback
+cd ~/git/Momentum
+venv/bin/python -m pytest -q
+launchctl kickstart -k gui/$(id -u)/local.atlas.momentum
+tail -f bot.log   # expect "Logged in as Momentum", "Synced N commands", no traceback
 ```
+
+**Mikrus is the fallback** (`ssh mikrus`, `/home/ludwikc/Momentum`): `momentum-bot.service` is
+stopped and disabled. Never run both at once: they share one token. Go back with
+`deploy/atlas/cutover.sh rollback`. The `mikrus_stats.py` cron still runs there on purpose.
 Doc-only changes need no restart. (The old `run_bot.sh` / `bot.pid` / `nohup` flow is retired.)
 
 ---
@@ -181,6 +181,7 @@ Loaded from `.env` via `load_dotenv()` (token also read from `private.py`).
 | `GDRIVE_FOLDER_ID` | gdrive.py | Destination folder in the Shared Drive |
 | `OPENAI_API_KEY` | transcribe.py | Enables transcription + summary |
 | `MOMENTUM_LLM_PROVIDER` / `MOMENTUM_OLLAMA_MODEL` | llm.py | `openai` (default) or `ollama` + local model name (Atlas: `qwen3.5:9b`) |
+| `MOMENTUM_OLLAMA_CHAT_MODEL` | llm.py | Optional second Ollama model for ordinary talk only (Atlas: `bielik-8k`, built from `deploy/atlas/bielik-8k.Modelfile`); coaching, meetings, command facts, images and summaries stay on the main model, which also takes over on errors |
 | `MOMENTUM_STT_PROVIDER` | local_whisper.py | `openai` (default) or `mlx` (local Whisper, Apple Silicon only) |
 | `MOMENTUM_VOICE_LIVE` | config.py | `off` disables spoken replies on this machine (TTS still needs OpenAI) |
 | `DEBUG_ASYNCIO` | main.py | Optional asyncio debug mode |
@@ -441,12 +442,16 @@ Loose, not commitments (mirrors README):
 ## Changelog
 
 **2026-12**
+- **Dwa modele i rozmowa w turach** — pierwsza rozmowa na żywo pokazała, że mały model przepisuje
+  własną poprzednią odpowiedź, gdy dostaje rozmowę jako jeden blok. Teraz dostaje prawdziwe tury,
+  a powtórki, wymyślone oznaczenia i udawane „wpisuję, ustawiam" zatrzymuje `local_router`.
+  Zwykłe rozmowy prowadzi Bielik (`MOMENTUM_OLLAMA_CHAT_MODEL`), resztę `qwen3.5:9b`.
 - **Momentum na modelu lokalnym (Atlas)** — opcjonalny tryb Ollama (`qwen3.5:9b`) z lokalnym
   Whisperem i wyszukiwaniem lekcji bez embeddingów. Mały model wołał narzędzia zawodnie i zmyślał
   komendy, godziny oraz treść spotkań, więc fakty dobiera kod, a odpowiedź z nieistniejącą komendą
   albo liczbą spoza faktów jest poprawiana lub zastępowana czystym faktem. Na wiadomość wskazującą
   na kryzys odpowiada stały tekst z numerami pomocy, w obu trybach, przed limitami i modelem.
-  Produkcja nadal działa na mikrusie.
+  Produkcja przeniesiona z mikrusa na Atlasa 23.12.2026; mikrus zostaje jako zapas.
 
 **2026-11**
 - **Momentum pisze jak Ludwik na Discordzie** — zwykłe przywołanie

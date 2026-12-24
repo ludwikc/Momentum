@@ -4,6 +4,7 @@ Things a small model must not be trusted with: noticing a person in crisis,
 fetching the right meeting, and naming only commands that exist.
 """
 import re
+from difflib import SequenceMatcher
 from datetime import date, timedelta
 
 from local_persona import COMMUNITY_GUIDE
@@ -162,6 +163,53 @@ def drop_self_ping(reply: str, user_msg: str) -> str:
     return out or reply
 
 
+def drop_unknown_pings(reply: str, source: str) -> str:
+    """Remove <@id> / <#id> tokens the model made up (absent from ``source``)."""
+    known = set(re.findall(r"<[@#][!&]?\d+>", source or ""))
+    return re.sub(r" ?\(?<[@#][!&]?\d+>\??\)?",
+                  lambda m: m.group(0) if re.search(r"<[^>]+>", m.group(0)).group(0) in known else "",
+                  reply or "").strip()
+
+
+# --- news about people ----------------------------------------------------------
+_NEWS_RE = re.compile(
+    r"\bco (?:tam |slychac |nowego )*u (?!ciebie|cb\b|was\b|nas\b)\w+"
+    r"|\bco (?:\w+ )?(?:robi|porabia|robil|robila|pisal|pisala)\b|\bgdzie (?:jest|sa|byl|byla|zniknal|zniknela)\b"
+    r"|\b(?:dzialo|dzieje|wydarzylo) sie\b|\bsie (?:\w+ ){0,2}(?:dzialo|dzieje|wydarzylo)\b|\bco mnie ominelo\b"
+)
+
+
+def asks_for_news(text: str) -> bool:
+    """A question about what someone is up to or what happened: a model invents an answer."""
+    return bool(_NEWS_RE.search(fold(text)))
+
+
+_SERVER_NEWS_RE = re.compile(
+    r"\bco mnie ominelo\b|(?=.*\b(?:serwer\w*|kanal\w*|discor\w*)\b).*"
+    r"(?:\b(?:dzialo|dzieje|wydarzylo) sie\b|\bsie (?:\w+ ){0,2}(?:dzialo|dzieje|wydarzylo)\b|\bco nowego\b)",
+    re.S,
+)
+SERVER_NEWS_REPLY = ("tego nie wiem, widzę tylko kilka ostatnich wiadomości z tego kanału. "
+                     "Za to śmiało pytaj, o czym było ostatnie daily 🙂")
+
+
+def asks_for_server_news(text: str) -> bool:
+    """Told not to guess, both models still made up threads; there is no data to answer from."""
+    return bool(_SERVER_NEWS_RE.search(fold(text)))
+
+
+# --- promises -----------------------------------------------------------------
+_DEED_RE = re.compile(
+    r"\b(?:wpisuje|wpisalem|ustawiam|ustawilem|dodaje|dodalem|zapisuje|zapisalem|odhaczam|odhaczylem"
+    r"|wysylam|wyslalem|przypomne (?:ci|wam)|bede (?:ci|wam)? ?przypomina\w*)\b"
+)
+
+
+def claims_deed(reply: str) -> bool:
+    """Does the reply claim an action? In chat Momentum only talks: people run the commands."""
+    return bool(_DEED_RE.search(fold(reply)))
+
+
 # --- numbers ------------------------------------------------------------------
 _NUMBER_RE = re.compile(r"\d+(?::\d{2})?")
 _TOKEN_RE = re.compile(r"<[@#][!&]?\d+>")
@@ -175,3 +223,60 @@ def _numbers(text: str) -> set[str]:
 def ungrounded_numbers(reply: str, source: str) -> list[str]:
     """Hours and amounts in ``reply`` that ``source`` (facts + conversation) lacks."""
     return sorted(_numbers(reply) - _numbers(source))
+
+
+# --- conversation -------------------------------------------------------------
+# The bot's own service posts. As chat turns they would only teach a bad style.
+_SERVICE_RE = re.compile(
+    r"\A(?:🎙️ Nagranie|🔴 Automatyczne|🚨)|Bot Momentum (?:jest online|przechodzi w tryb offline)"
+)
+
+
+def conversation_turns(user_msg: str) -> tuple[str, list[dict]]:
+    """Split build_summon_prompt's text into (participants, real chat turns).
+
+    Given one block of text, a small model copies its own earlier line from it
+    instead of answering. As separate turns it knows who said what.
+    """
+    header, _, rest = (user_msg or "").partition("\n\n")
+    body, _, _ = rest.rpartition("\n\n")
+    names = re.findall(r"^(.+?) = <@!?\d+>$", header, re.M)
+    if not body or not names:
+        return "", []
+    start = re.compile(rf"^({'|'.join(map(re.escape, [*names, 'Momentum']))}): ?", re.M)
+    marks = list(start.finditer(body))
+    turns: list[dict] = []
+    for mark, following in zip(marks, [*marks[1:], None]):
+        text = body[mark.end():following.start() if following else None].strip()
+        own = mark.group(1) == "Momentum"
+        if not text or (own and _SERVICE_RE.search(text)):
+            continue
+        role, line = ("assistant", text) if own else ("user", f"{mark.group(1)}: {text}")
+        if turns and turns[-1]["role"] == role:
+            turns[-1]["content"] += "\n" + line
+        else:
+            turns.append({"role": role, "content": line})
+    while turns and turns[0]["role"] == "assistant":
+        turns.pop(0)
+    return header, turns
+
+
+def repeats_itself(reply: str, turns: list[dict]) -> bool:
+    """Is ``reply`` (nearly) something Momentum just said? "bajo!" twice is fine."""
+    words = re.findall(r"\w+", fold(reply))
+    if len(words) < 4:
+        return False
+    for turn in turns:
+        if turn["role"] != "assistant":
+            continue
+        for line in [turn["content"], *turn["content"].split("\n")]:
+            if SequenceMatcher(None, words, re.findall(r"\w+", fold(line))).ratio() > 0.75:
+                return True
+    return False
+
+
+_LONGER_RE = re.compile(r"\bdluz(?:sz|ej)|\brozwin|\bwiecej (?:szczegol|napisz|o tym)|\bnapisz wiecej|\brozpisz")
+
+
+def wants_longer(text: str) -> bool:
+    return bool(_LONGER_RE.search(fold(text)))

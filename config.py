@@ -173,6 +173,10 @@ LOCAL_TRANSCRIPT_LIST_LIMIT = 15
 LOCAL_TEMPERATURE = 0.6
 LOCAL_FACT_TEMPERATURE = 0.2  # komendy, godziny, kwoty: bez fantazji
 LOCAL_SUMMARY_CHUNK_CHARS = 40000
+# MOMENTUM_OLLAMA_CHAT_MODEL (ordinary talk) runs with an 8k context: longer prompts go
+# to the main model, and so does everything after an error or this many seconds.
+LOCAL_CHAT_MAX_CHARS = 16000
+LOCAL_CHAT_TIMEOUT_S = 75
 MOMENTUM_TOOL_ROUNDS = 4               # max list/read tool round-trips per summon
 
 # Powitania na kanale Deep Work (cogs.queue_cog). Bot wita wchodzących raz dziennie

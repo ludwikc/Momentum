@@ -17,6 +17,7 @@ Zabezpieczenia (config.MOMENTUM_*):
   razy dziennie (czas warszawski) — limit sprawdzany PRZED wywołaniem modelu,
   więc zablokowany użytkownik nie kosztuje tokenów.
 """
+import re
 import asyncio
 import base64
 import json
@@ -36,6 +37,8 @@ import local_persona
 import local_router
 import transcripts
 from config import (
+    LOCAL_CHAT_MAX_CHARS,
+    LOCAL_CHAT_TIMEOUT_S,
     LOCAL_FACT_TEMPERATURE,
     LOCAL_TEMPERATURE,
     LOCAL_TRANSCRIPT_LIST_LIMIT,
@@ -724,7 +727,7 @@ def _create_completion(client, base_kwargs: dict, max_tokens: int):
 
 
 def _chat(client, messages: list, *, max_tokens: int, with_tools: bool, tool_choice=None,
-          tools: list | None = None, temperature: float | None = None):
+          tools: list | None = None, temperature: float | None = None, local_model: str = ""):
     """One chat completion, adapting once to what MOMENTUM_MODEL accepts.
 
     gpt-5-class models reason at ``reasoning_effort`` (kept low for latency) and
@@ -746,7 +749,7 @@ def _chat(client, messages: list, *, max_tokens: int, with_tools: bool, tool_cho
             base["tool_choice"] = tool_choice
     if llm.local():
         base.pop("tool_choice", None)  # Ollama may ignore it; callers must not rely on it
-        return llm.complete(client, **base, max_tokens=max_tokens,
+        return llm.complete(client, **base, local_model=local_model, max_tokens=max_tokens,
                             temperature=LOCAL_TEMPERATURE if temperature is None else temperature)
     while True:
         try:
@@ -1034,6 +1037,21 @@ def _meeting_note(question: str, today_str: str) -> str:
     )
 
 
+def _local_chat(client, messages: list, *, talk: bool, **options):
+    """Ordinary talk goes to the Polish chat model when one is set, the rest to the main one.
+
+    Any trouble with the chat model falls back to the main model.
+    """
+    model = llm.chat_model() if talk else ""
+    if model and sum(len(str(m["content"])) for m in messages) <= LOCAL_CHAT_MAX_CHARS:
+        try:
+            return _chat(client.with_options(timeout=LOCAL_CHAT_TIMEOUT_S), messages,
+                         with_tools=False, local_model=model, **options)
+        except Exception as e:
+            logger.warning("Model rozmów %s zawiódł (%s), odpowiada główny", model, type(e).__name__)
+    return _chat(client, messages, with_tools=False, **options)
+
+
 def _reply_via_local(client, user_msg: str, today_str: str, coaching: bool,
                      force_engage: bool = False, offer_coaching: bool = False,
                      image_urls: list[str] | None = None, question: str = "") -> str:
@@ -1045,10 +1063,12 @@ def _reply_via_local(client, user_msg: str, today_str: str, coaching: bool,
     this model family re-reads the whole prompt for every new message.
     """
     own_words = local_router.last_speaker_text(user_msg) or question
+    participants, turns = local_router.conversation_turns(user_msg)
     notes = [f"Dzisiaj jest {_weekday(today_str)}, {today_str}."]
     cap = MOMENTUM_MAX_TOKENS
     offer = False
-    facts = ""
+    facts = meeting = ""
+    news = False
     if coaching:
         lessons = kb_local.search(_lesson_keywords(client, user_msg), MOMENTUM_KB_MATCH_COUNT)
         if not lessons:
@@ -1058,8 +1078,9 @@ def _reply_via_local(client, user_msg: str, today_str: str, coaching: bool,
         notes.append("LEKCJE (materiał dla Ciebie, nie wspominaj o nich):\n" + _format_lessons(lessons))
         notes.append("Odpowiedz na prośbę o coaching: najwyżej 4 krótkie zdania i jeden mały ruch na dziś.")
     else:
-        messages = [{"role": "system", "content": local_persona.LOCAL_SYSTEM_PROMPT},
-                    *local_persona.example_messages()]
+        if local_router.asks_for_server_news(question) and not local_router.is_meeting_question(question):
+            return local_router.SERVER_NEWS_REPLY
+        messages = [{"role": "system", "content": local_persona.chat_prompt()}]
         meeting = _meeting_note(question, today_str)
         facts = "" if meeting else local_persona.facts_for(local_router.fold(question))
         if meeting:
@@ -1074,32 +1095,70 @@ def _reply_via_local(client, user_msg: str, today_str: str, coaching: bool,
             notes.append("Ktoś mówi o swojej trudności albo prosi o radę. Odpowiedz jednym, dwoma "
                          "zdaniami dokładnie o jego sprawie: po ludzku i z jednym małym, zwyczajnym "
                          "krokiem na dziś. Bez metafor.")
+        if not (meeting or facts):
+            news = local_router.asks_for_news(question)
+            notes.append("O ludziach i serwerze wiesz tylko tyle, ile jest w rozmowie powyżej." + (
+                " Pytają o coś, czego tam może nie być. Nie zgaduj i niczego nie sugeruj: jeśli tego nie "
+                "ma, napisz jednym krótkim, luźnym zdaniem, że nie wiesz." if news else ""))
         if force_engage:
             notes.append("Zwrócono się wprost do Ciebie, więc odpowiadasz. Bez [CISZA].")
+        if local_router.wants_longer(question):
+            note = ("Prosi o dłuższą wypowiedź, więc teraz napisz 4-6 pełnych zdań. Nie opowiadaj "
+                    "o ludziach z serwera niczego, czego nie ma w rozmowie. ")
+            if re.search(r"wiadomos|tekst", local_router.fold(question)):
+                note += ("Gdy tematu nie podano, opowiedz luźno, w czym pomagasz: Daily Coaching o 12:34, "
+                         "/coaching-momentum, /done, /todo, /przypomnij, /pomodoro.")
+            else:
+                note += "Trzymaj się tematu rozmowy, bez komend."
+            notes.append(note)
         if image_urls:
             notes.append("Do wiadomości dołączono obraz. Odpowiedz na podstawie tego, co na nim "
                          "widać. Nieczytelny? Powiedz to. Nie zgaduj.")
-    prompt = f"{user_msg}\n\n" + "\n\n".join(notes)
+    if turns and turns[-1]["role"] == "user" and question:
+        notes.append(f"Odpowiadasz teraz na tę wiadomość: {question}" if force_engage else
+                     f"Ostatnia wiadomość: {question}\nJeśli nikt w niej nie zwraca się do Ciebie (np. mowa "
+                     "o pędzie w fizyce), zwróć dokładnie: [CISZA]")
+        messages += turns[:-1]
+        prompt = "\n\n".join([turns[-1]["content"], f"[{participants}]", *notes])
+    else:
+        prompt = "\n\n".join([user_msg, *notes])
     messages.append({"role": "user", "content": build_multimodal_content(prompt, image_urls)})
 
+    repeated = False
     for _ in range(2):
-        msg = _chat(client, messages, max_tokens=cap, with_tools=False,
-                    temperature=LOCAL_FACT_TEMPERATURE if facts else None).choices[0].message
+        msg = _local_chat(client, messages, max_tokens=cap,
+                          talk=not (coaching or facts or meeting or image_urls),
+                          temperature=LOCAL_FACT_TEMPERATURE if facts or meeting or news else None).choices[0].message
         reply = local_router.drop_self_ping(local_persona.tidy(msg.content), user_msg)
+        reply = local_router.drop_unknown_pings(
+            reply, f"{user_msg}\n{facts}\n{local_persona.COMMUNITY_GUIDE}")
         made_up = [f"/{c}" for c in local_router.unknown_commands(reply)]
+        # A fact asked for twice may well get the same answer twice.
+        repeated = not facts and local_router.repeats_itself(
+            reply, [*turns, *local_persona.example_replies()])
         if facts:
             made_up += local_router.ungrounded_numbers(reply, f"{facts}\n{user_msg}")
             key = local_persona.key_command(local_router.fold(question))
             if key and key not in reply and not made_up:
                 break  # the answer leaves out how to do it: give the plain fact
-        if not made_up:
+        deed = local_router.claims_deed(reply)
+        if not made_up and not repeated and not deed:
             return f"{COACHING_OFFER_SENTINEL}\n{reply}" if offer and reply else reply
-        logger.info("Model zmyślił %s", made_up)
+        logger.info("Model %s", f"zmyślił {made_up}" if made_up else
+                    "powtórzył swoją wiadomość" if repeated else "udaje, że coś zrobił")
         messages.append({"role": "assistant", "content": reply})
         messages.append({"role": "user", "content": (
-            f"Tego nie ma: {', '.join(made_up)}. Napisz tę odpowiedź od nowa, bez tego.")})
+            f"Tego nie ma: {', '.join(made_up)}. Napisz tę odpowiedź od nowa, bez tego." if made_up else
+            f"To już napisałeś wcześniej. Odpowiedz inaczej i dokładnie na to: {question or own_words}"
+            if repeated else
+            "Niczego sam nie wpisujesz, nie ustawiasz ani nie wysyłasz, robi to rozmówca. "
+            "Napisz tę odpowiedź od nowa, bez udawania, że coś zrobiłeś.")})
+    if repeated:
+        return "zaciąłem się 🫣 napisz to jeszcze raz innymi słowami"
     if facts:
         return local_persona.plain_fact(local_router.fold(question))
+    if not made_up:
+        return "tego sam nie zrobię, ale wpisz / na czacie i zobacz, co da się ustawić 🙂"
     return "Nie mam takiej komendy. Wpisz / na czacie, to zobaczysz wszystkie moje 🙂"
 
 

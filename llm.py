@@ -31,9 +31,14 @@ def client(**options):
     )
 
 
-def complete(connection, **kwargs):
+def chat_model() -> str:
+    """Optional second local model for ordinary talk (better Polish), or ""."""
+    return os.getenv("MOMENTUM_OLLAMA_CHAT_MODEL", "").strip()
+
+
+def complete(connection, *, local_model: str = "", **kwargs):
     if local():
-        kwargs["model"] = os.getenv("MOMENTUM_OLLAMA_MODEL", "qwen3.5:4b")
+        kwargs["model"] = local_model or os.getenv("MOMENTUM_OLLAMA_MODEL", "qwen3.5:4b")
         kwargs["reasoning_effort"] = "none"
         if "max_completion_tokens" in kwargs:
             kwargs["max_tokens"] = kwargs.pop("max_completion_tokens")

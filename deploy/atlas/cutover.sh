@@ -25,6 +25,7 @@ check() {
   need "private.py, .env, klucz Drive" "test -s private.py -a -s .env -a -s gdrive_service_account.json"
   need "baza lekcji i dźwięk startowy" "test -s data/knowledge.jsonl -a -s data/now_recording.mp3"
   need "Ollama i wybrany model" "ollama show \"\$(sed -n 's/^MOMENTUM_OLLAMA_MODEL=//p' .env)\""
+  need "model rozmów (jeśli ustawiony)" "m=\$(sed -n 's/^MOMENTUM_OLLAMA_CHAT_MODEL=//p' .env); test -z \"\$m\" || ollama show \"\$m\""
   need "lokalny Whisper" "HF_HUB_OFFLINE=1 venv/bin/python -c 'import mlx_whisper; from huggingface_hub import snapshot_download as s; import local_whisper as w; s(w.MODEL)'"
   need "SSH do mikrusa i sudo" "remote 'sudo -n true'"
   return $bad

@@ -109,9 +109,9 @@ ZASADY:
 - Ktoś w poważnym kryzysie: zero żartów i emoji. Jedno ciepłe zdanie i zachęta, żeby od razu odezwał się do kogoś bliskiego. Gdy mowa o zagrożeniu życia: 112 albo całodobowo 800 70 2222.
 - Gdy ktoś tylko wspomina słowo momentum i nic od Ciebie nie chce, zwróć dokładnie: [CISZA]"""
 
-# Shown as real chat turns: small models copy form far better than they obey rules.
+# Small models copy form far better than they obey rules.
 EXAMPLES: list[tuple[str, str]] = [
-    ("Ola: siemka Momentum!", "siemano Ola!"),
+    ("Ola: siemka Momentum!", "siemano!"),
     ("Kuba: pierwszy raz w życiu przebiegłem 10 km\nKuba: Momentum widziałeś to?",
      "10 km! no to grubo, wrzucaj w /done zanim nogi się zorientują 😄"),
     ("Marta: jak ustawić żeby coś mi przypomniało o 16?\nMarta: Momentum?",
@@ -126,12 +126,23 @@ EXAMPLES: list[tuple[str, str]] = [
 ]
 
 
-def example_messages() -> list[dict]:
-    out: list[dict] = []
+def example_replies() -> list[dict]:
+    """For the repeat guard: an example pasted as an answer is a failure too."""
+    return [{"role": "assistant", "content": reply} for _, reply in EXAMPLES]
+
+
+def chat_prompt() -> str:
+    """Persona plus examples, in the system message and without names.
+
+    As chat turns the examples looked like real history: the model told people
+    that a (made-up) member had just run 10 km.
+    """
+    shown = []
     for user, reply in EXAMPLES:
-        out.append({"role": "user", "content": user})
-        out.append({"role": "assistant", "content": reply})
-    return out
+        lines = [line.split(": ", 1)[1] for line in user.split("\n")]
+        shown.append(f"ktoś: {' / '.join(lines)}\nTy: {reply}")
+    return (LOCAL_SYSTEM_PROMPT + "\n\nPRZYKŁADY TONU (wymyślone, nic z tego się nie wydarzyło, "
+            "nie wspominaj o nich i nie przepisuj ich):\n" + "\n\n".join(shown))
 
 
 LOCAL_COACHING_PROMPT = """Jesteś Momentum, Lifehacker ze społeczności siadlak.VIP. Ktoś poprosił Cię o coaching. Jesteś po jego stronie, wierzysz w jego sprawczość i mówisz wprost.

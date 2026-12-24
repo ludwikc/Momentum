@@ -1,0 +1,2 @@
+FROM SpeakLeash/bielik-11b-v3.2-instruct:Q4_K_M
+PARAMETER num_ctx 8192

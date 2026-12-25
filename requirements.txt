@@ -12,6 +12,9 @@ supabase>=2.0.0
 # Voice recording (cogs.voicerecord, /nagraj) — install with: pip install -r requirements.txt --pre
 PyNaCl>=1.5.0
 discord-ext-voice-recv>=0.5.0a0
+# DAVE (E2EE voice) decryption. Pinned: with 0.2.1 every recording on Atlas came out
+# as noise (24.12.2026); 0.1.6 decrypts correctly with discord.py 2.7.1 + dave_patch.py.
+davey==0.1.6
 google-api-python-client>=2.0.0
 google-auth>=2.0.0
 

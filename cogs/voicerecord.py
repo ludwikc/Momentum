@@ -245,6 +245,10 @@ class VoiceRecord(commands.Cog):
                 logger.error("stop_listening failed: %s", e)
             await asyncio.sleep(0.5)
             try:
+                dave_patch.report(vc)
+            except Exception as e:
+                logger.warning("DAVE summary failed: %s", e)
+            try:
                 await vc.disconnect(force=True)
             except Exception as e:
                 logger.error("disconnect failed: %s", e)
@@ -257,6 +261,17 @@ class VoiceRecord(commands.Cog):
         self.rec_id = None
         self.participants = []
         return wav_path
+
+    @staticmethod
+    def _discard_recording(wav_path: str) -> None:
+        for path in (wav_path, wav_path + ".diarization.json", wav_path + ".recovery-attempts"):
+            try:
+                os.remove(path)
+            except FileNotFoundError:
+                pass
+            except OSError as e:
+                logger.warning("Could not delete empty recording file %s: %s", path, e)
+        logger.info("Empty recording discarded: %s", wav_path)
 
     async def _transcode_to_mp3(self, wav_path: str) -> str | None:
         """WAV -> MP3 via ffmpeg. Returns mp3 path, or None on failure."""
@@ -309,6 +324,9 @@ class VoiceRecord(commands.Cog):
             started, slug, rec_id = parsed
             if not os.path.exists(wav_path):
                 continue  # finished/deleted between the startup snapshot and now
+            if transcripts.is_empty_recording(wav_path):
+                self._discard_recording(wav_path)
+                continue
             try:
                 await self._publish_recovered(wav_path, started, slug, rec_id)
             except Exception:
@@ -508,6 +526,15 @@ class VoiceRecord(commands.Cog):
         wav_path = await self._teardown()
         if not wav_path or not os.path.exists(wav_path):
             msg = "Nie udało się zapisać nagrania (brak pliku audio)."
+        elif transcripts.is_empty_recording(wav_path):
+            # Nobody spoke: an empty MP3 only makes Whisper fail and the mod
+            # channel cry "transcription failed" (25.12.2026). Drop the WAV and
+            # its sidecar too, or orphan recovery re-alerts on the next start.
+            self._discard_recording(wav_path)
+            suffix = f" ({reason})" if reason else ""
+            msg = (f"🎙️ Nagranie z **#{channel_name}**{suffix} było puste: nikt nic "
+                   f"nie powiedział. Nic nie zapisałem.")
+            enough_participants = False
         else:
             mp3_path = await self._transcode_to_mp3(wav_path)
             if mp3_path is None:

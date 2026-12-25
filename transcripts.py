@@ -23,6 +23,7 @@
 import logging
 import os
 import re
+import wave
 from datetime import date, datetime
 from typing import Optional
 
@@ -227,3 +228,15 @@ def find_orphans(recording_names: list[str], transcript_names: list[str]) -> lis
         if parsed is not None and parsed[2] not in have:
             out.append(r)
     return out
+
+
+def is_empty_recording(wav_path: str) -> bool:
+    """True when the WAV holds no audio frames at all (nobody spoke).
+
+    An unreadable file is not "empty": it may still hold audio worth keeping.
+    """
+    try:
+        with wave.open(wav_path, "rb") as w:
+            return w.getnframes() == 0
+    except (OSError, EOFError, wave.Error):
+        return False

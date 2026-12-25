@@ -124,3 +124,36 @@ class FindOrphansTest(unittest.TestCase):
     def test_empty_inputs(self):
         self.assertEqual(find_orphans([], []), [])
         self.assertEqual(find_orphans([], self.TRANSCRIPTS), [])
+
+
+class IsEmptyRecordingTest(unittest.TestCase):
+    """25.12.2026: a 12 s manual recording with nobody speaking became an empty
+    MP3, Whisper failed on it and the mod channel got a transcription-failure
+    alert for a meeting that never had a word in it."""
+
+    def _wav(self, frames: int) -> str:
+        import os
+        import wave
+        fd, path = tempfile.mkstemp(suffix=".wav")
+        os.close(fd)
+        with wave.open(path, "wb") as w:
+            w.setnchannels(2)
+            w.setsampwidth(2)
+            w.setframerate(48000)
+            w.writeframes(b"\x00\x00\x00\x00" * frames)
+        self.addCleanup(os.remove, path)
+        return path
+
+    def test_wav_with_no_frames_is_empty(self):
+        self.assertTrue(transcripts.is_empty_recording(self._wav(0)))
+
+    def test_wav_with_audio_is_not_empty(self):
+        self.assertFalse(transcripts.is_empty_recording(self._wav(960)))
+
+    def test_unreadable_file_is_not_treated_as_empty(self):
+        fd, path = tempfile.mkstemp(suffix=".wav")
+        import os
+        os.write(fd, b"not a wav")
+        os.close(fd)
+        self.addCleanup(os.remove, path)
+        self.assertFalse(transcripts.is_empty_recording(path))
